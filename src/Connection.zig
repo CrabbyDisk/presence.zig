@@ -16,21 +16,17 @@ const OpCode = enum(u32) {
 
 id: u64,
 alloc: Allocator,
+io: std.Io,
 stream: std.Io.net.Stream,
-writer: std.Io.net.Stream.Writer,
-reader: std.Io.net.Stream.Reader,
+buffer: [1024]u8,
 
 pub fn open(io: Io, id: u64, alloc: Allocator) !Connection {
     const addr = try Io.net.UnixAddress.init("/run/user/1000/discord-ipc-0");
     const stream = try addr.connect(io);
 
-    const write_buffer = try alloc.alloc(u8, 1024);
-    const writer = stream.writer(io, write_buffer);
+    const buffer = undefined;
 
-    const read_buffer = try alloc.alloc(u8, 1024);
-    const reader = stream.reader(io, read_buffer);
-
-    var self = Connection{ .id = id, .alloc = alloc, .stream = stream, .writer = writer, .reader = reader };
+    var self = Connection{ .id = id, .alloc = alloc, .io = io, .stream = stream, .buffer = buffer };
 
     const string = try std.fmt.allocPrint(alloc, "{}", .{id});
 
@@ -50,14 +46,28 @@ pub fn close(self: *Connection, io: Io) void {
 }
 
 pub fn write(self: *Connection, opcode: OpCode, payload: anytype) !void {
+    var writer = self.stream.writer(self.io, &self.buffer);
+
     var stringified: Io.Writer.Allocating = .init(self.alloc);
     defer stringified.deinit();
 
     try std.json.fmt(payload, .{}).format(&stringified.writer);
 
-    _ = try self.writer.interface.write(&pack(.{ .len = @truncate(stringified.written().len), .code = opcode }));
-    _ = try self.writer.interface.write(stringified.written());
-    try self.writer.interface.flush();
+    _ = try writer.interface.write(&pack(.{ .len = @truncate(stringified.written().len), .code = opcode }));
+    _ = try writer.interface.write(stringified.written());
+    try writer.interface.flush();
+}
+
+pub fn set_activity(self: *Connection, activity: anytype) !void {
+    const activity_payload = .{
+        .cmd = "SET_ACTIVITY",
+        .args = .{
+            .pid = std.os.linux.getpid(),
+            .activity = activity,
+        },
+        .nonce = &rich_presence.formatUUID(rich_presence.generateUUID(self.io)),
+    };
+    try self.write(.Frame, activity_payload);
 }
 
 pub const Header = extern struct {
